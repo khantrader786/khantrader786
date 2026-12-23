@@ -1,7 +1,9 @@
+import asyncio
 import os
 import random
 import sqlite3
 from datetime import datetime
+from aiohttp import web
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
     ApplicationBuilder,
@@ -12,14 +14,15 @@ from telegram.ext import (
     filters,
 )
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", "")
+BOT_TOKEN = os.getenv("BOT_TOKEN", "9213504257:AAGsGjfRyS0WVv3giOoCWjoZGcCNBS87erw").strip()
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
-CHANNEL_ID = os.getenv("CHANNEL_ID", "")  # Private channel ke liye -100... numeric ID
+CHANNEL_ID = os.getenv("CHANNEL_ID", "").strip()
+PORT = int(os.getenv("PORT", "10000"))
 
 OWNER_USERNAME = "@HK_OFFICIIAL"
 CHANNEL_URL = "https://t.me/+a8mLX6BHJ0BmMGY8"
 BROKER_LINK = "https://broker-qx.pro/?lid=2091962"
-BOT_URL = os.getenv("BOT_URL", "https://t.me/YourHKBotUsername")
+BOT_URL = os.getenv("BOT_URL", "https://t.me/HK_OFFICIIAL")
 
 DB_PATH = "hk_bot.db"
 
@@ -411,18 +414,42 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
 
 
-def main():
+async def health_handler(request):
+    return web.Response(text="HK Trader Bot OK")
+
+
+async def run_all():
     if not BOT_TOKEN:
         raise RuntimeError("BOT_TOKEN environment variable set karein.")
     init_db()
-    app = ApplicationBuilder().token(BOT_TOKEN).build()
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("post", post_promo))
-    app.add_handler(CommandHandler("approve", approve))
-    app.add_handler(CallbackQueryHandler(callbacks))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_handler))
-    app.run_polling()
+
+    web_app = web.Application()
+    web_app.router.add_get("/", health_handler)
+    runner = web.AppRunner(web_app)
+    await runner.setup()
+    site = web.TCPSite(runner, "0.0.0.0", PORT)
+    await site.start()
+
+    tg_app = ApplicationBuilder().token(BOT_TOKEN).build()
+    tg_app.add_handler(CommandHandler("start", start))
+    tg_app.add_handler(CommandHandler("post", post_promo))
+    tg_app.add_handler(CommandHandler("approve", approve))
+    tg_app.add_handler(CallbackQueryHandler(callbacks))
+    tg_app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_handler))
+
+    await tg_app.initialize()
+    await tg_app.start()
+    await tg_app.updater.start_polling()
+
+    try:
+        while True:
+            await asyncio.sleep(3600)
+    finally:
+        await tg_app.updater.stop()
+        await tg_app.stop()
+        await tg_app.shutdown()
+        await runner.cleanup()
 
 
 if __name__ == "__main__":
-    main()
+    asyncio.run(run_all())
