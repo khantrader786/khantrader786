@@ -1,45 +1,97 @@
 import json
 import os
+import re
 import time
 from urllib.error import HTTPError, URLError
+from urllib.parse import parse_qs, urlparse
 from urllib.request import Request, urlopen
 
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
-ADMIN_ID = str(os.environ.get("ADMIN_ID", "")).strip()
-CHANNEL_ID = os.environ.get("CHANNEL_ID", "").strip()
-AFFILIATE_URL = os.environ.get("AFFILIATE_URL", "https://t.me/+a8mLX6BHJ0BmMGY8").strip()
-CHANNEL_INVITE = os.environ.get("CHANNEL_INVITE", "https://t.me/+a8mLX6BHJ0BmMGY8").strip()
-BRAND_NAME = os.environ.get("BRAND_NAME", "HK TRADER OFFICIAL").strip()
+# =====================================================================
+# 1. CONFIGURATION (Env first, verified defaults as fallback)
+# =====================================================================
+DEFAULT_BOT_TOKEN = "9213504257:AAFVVseTWRMcw9z_LVuHczP93PMm2bpxLL4"
+DEFAULT_ADMIN_ID = "8585845907"
+DEFAULT_CHANNEL_ID = "-1002731802095"
+DEFAULT_INVITE_URL = "https://t.me/+a8mLX6BHJ0BmMGY8"
+
+BOT_TOKEN = (os.environ.get("BOT_TOKEN") or DEFAULT_BOT_TOKEN).strip()
+ADMIN_ID = str(os.environ.get("ADMIN_ID") or DEFAULT_ADMIN_ID).strip()
+CHANNEL_ID = str(os.environ.get("CHANNEL_ID") or DEFAULT_CHANNEL_ID).strip()
+AFFILIATE_URL = (os.environ.get("AFFILIATE_URL") or DEFAULT_INVITE_URL).strip()
+CHANNEL_INVITE = (os.environ.get("CHANNEL_INVITE") or DEFAULT_INVITE_URL).strip()
+BRAND_NAME = (os.environ.get("BRAND_NAME") or "HK TRADER OFFICIAL").strip()
+BROKER_NAME = (os.environ.get("BROKER_NAME") or "Partner Desk").strip()
+SUPPORT_HANDLE = (os.environ.get("SUPPORT_HANDLE") or "@PPRO_PROMOTER").strip()
 
 API_BASE = f"https://api.telegram.org/bot{BOT_TOKEN}"
 
-# Runtime state (serverless memory; persists across warm invocations)
+# Optional Telegram custom animated emoji IDs (set via env JSON if your channel/bot has them)
+# Example env: CUSTOM_EMOJI_MAP='{"fire":"5368324170671202286","bolt":"5368324170671202286"}'
+try:
+    CUSTOM_EMOJI_MAP = json.loads(os.environ.get("CUSTOM_EMOJI_MAP") or "{}")
+    if not isinstance(CUSTOM_EMOJI_MAP, dict):
+        CUSTOM_EMOJI_MAP = {}
+except Exception:
+    CUSTOM_EMOJI_MAP = {}
+
+# =====================================================================
+# 2. IN-MEMORY RUNTIME STATE (Serverless warm-container state)
+# =====================================================================
 STATE = {
-    "users": {},          # uid -> {"username": ..., "name": ..., "trader_id": ..., "status": "none|pending|verified|rejected", "joined_at": ...}
-    "awaiting_id": set(), # uids currently typing their trading ID
-    "awaiting_broadcast": set(),
-    "awaiting_custom_post": set(),
+    "users": {},  # uid -> dict
+    "pending_action": {},  # uid -> {"mode": str, "target_uid": str | None}
     "stats": {
         "starts": 0,
         "callbacks": 0,
         "verifications_submitted": 0,
         "verifications_approved": 0,
+        "verifications_rejected": 0,
         "channel_posts": 0,
+        "photo_posts": 0,
         "broadcasts": 0,
+        "errors": 0,
     },
     "recent_logs": [],
 }
 
 
+def now_utc() -> str:
+    return time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())
+
+
 def log_event(text: str):
-    ts = time.strftime("%H:%M:%S", time.gmtime())
-    STATE["recent_logs"].append(f"[{ts} UTC] {text}")
-    STATE["recent_logs"] = STATE["recent_logs"][-25:]
+    entry = f"[{now_utc()}] {text}"
+    STATE["recent_logs"].append(entry)
+    STATE["recent_logs"] = STATE["recent_logs"][-40:]
 
 
+def is_admin(uid) -> bool:
+    return bool(ADMIN_ID) and str(uid).strip() == ADMIN_ID
+
+
+def escape_html(text: str) -> str:
+    return (
+        (text or "")
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+    )
+
+
+def emoji_tag(key: str, fallback: str) -> str:
+    eid = str(CUSTOM_EMOJI_MAP.get(key, "")).strip()
+    if eid.isdigit():
+        return f'<tg-emoji emoji-id="{eid}">{fallback}</tg-emoji>'
+    return fallback
+
+
+# =====================================================================
+# 3. TELEGRAM API CLIENT
+# =====================================================================
 def tg_call(method: str, payload: dict):
-    if not BOT_TOKEN:
-        return {"ok": False, "error": "BOT_TOKEN missing in environment"}
+    if not BOT_TOKEN or ":" not in BOT_TOKEN:
+        STATE["stats"]["errors"] += 1
+        return {"ok": False, "error": "Invalid BOT_TOKEN"}
     raw = json.dumps(payload).encode("utf-8")
     req = Request(
         f"{API_BASE}/{method}",
@@ -48,88 +100,39 @@ def tg_call(method: str, payload: dict):
         method="POST",
     )
     try:
-        with urlopen(req, timeout=20) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+        with urlopen(req, timeout=25) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            if not data.get("ok"):
+                STATE["stats"]["errors"] += 1
+            return data
     except (HTTPError, URLError, Exception) as exc:
+        STATE["stats"]["errors"] += 1
+        log_event(f"tg_call({method}) failed: {exc}")
         return {"ok": False, "error": str(exc)}
 
 
-def is_admin(uid) -> bool:
-    return bool(ADMIN_ID) and str(uid) == ADMIN_ID
-
-
-def ensure_user(from_obj: dict):
-    uid = str(from_obj.get("id", ""))
-    if not uid:
-        return ""
-    if uid not in STATE["users"]:
-        STATE["users"][uid] = {
-            "username": from_obj.get("username", ""),
-            "name": (from_obj.get("first_name", "") + " " + from_obj.get("last_name", "")).strip(),
-            "trader_id": None,
-            "status": "none",
-            "joined_at": int(time.time()),
-        }
-    else:
-        if from_obj.get("username"):
-            STATE["users"][uid]["username"] = from_obj.get("username")
-    return uid
-
-
-def main_menu_keyboard(uid):
-    rows = [
-        [
-            {"text": "📊 Session Desk", "callback_data": "desk_signals"},
-            {"text": "🔗 Partner Link", "callback_data": "desk_affiliate"},
-        ],
-        [
-            {"text": "✅ Verify ID", "callback_data": "desk_verify"},
-            {"text": "🪪 My Status", "callback_data": "desk_status"},
-        ],
-        [
-            {"text": "📜 Desk Rules", "callback_data": "desk_rules"},
-            {"text": "📣 Channel Hub", "url": CHANNEL_INVITE},
-        ],
-        [
-            {"text": "📈 Telemetry", "callback_data": "desk_stats"},
-            {"text": "❓ Help", "callback_data": "desk_help"},
-        ],
-    ]
-    if is_admin(uid):
-        rows.append([{"text": "🛠️ Admin Control Room", "callback_data": "admin_home"}])
-    return {"inline_keyboard": rows}
-
-
-def admin_keyboard():
-    return {
-        "inline_keyboard": [
-            [
-                {"text": "🔥 Post Live Emoji Alert", "callback_data": "admin_post_emoji"},
-                {"text": "✍️ Custom Channel Post", "callback_data": "admin_custom_post"},
-            ],
-            [
-                {"text": "📢 Broadcast Users", "callback_data": "admin_broadcast"},
-                {"text": "⏳ Pending Queue", "callback_data": "admin_pending"},
-            ],
-            [
-                {"text": "🔎 Test Channel Access", "callback_data": "admin_check_channel"},
-                {"text": "📋 Recent Logs", "callback_data": "admin_logs"},
-            ],
-            [{"text": "⬅️ Main Menu", "callback_data": "desk_home"}],
-        ]
-    }
-
-
-def send_msg(chat_id, text: str, reply_markup=None, parse_mode="HTML"):
+def send_msg(chat_id, text: str, reply_markup=None, parse_mode="HTML", disable_preview=True):
     payload = {
         "chat_id": chat_id,
         "text": text,
         "parse_mode": parse_mode,
-        "disable_web_page_preview": True,
+        "disable_web_page_preview": disable_preview,
     }
     if reply_markup:
         payload["reply_markup"] = reply_markup
     return tg_call("sendMessage", payload)
+
+
+def send_photo(chat_id, photo_url: str, caption: str, reply_markup=None, parse_mode="HTML"):
+    payload = {
+        "chat_id": chat_id,
+        "photo": photo_url,
+        "caption": caption,
+        "parse_mode": parse_mode,
+    }
+    if reply_markup:
+        payload["reply_markup"] = reply_markup
+    return tg_call("sendPhoto", payload)
 
 
 def edit_msg(chat_id, message_id, text: str, reply_markup=None, parse_mode="HTML"):
@@ -142,146 +145,279 @@ def edit_msg(chat_id, message_id, text: str, reply_markup=None, parse_mode="HTML
     }
     if reply_markup:
         payload["reply_markup"] = reply_markup
-    return tg_call("editMessageText", payload)
+    res = tg_call("editMessageText", payload)
+    if not res.get("ok") and "message is not modified" in str(res.get("description", "")).lower():
+        return {"ok": True, "not_modified": True}
+    return res
 
 
 def answer_cb(cb_id: str, text: str = "", show_alert: bool = False):
     return tg_call(
         "answerCallbackQuery",
-        {"callback_query_id": cb_id, "text": text, "show_alert": show_alert},
+        {
+            "callback_query_id": cb_id,
+            "text": text[:195],
+            "show_alert": show_alert,
+        },
     )
 
 
-def build_live_emoji_caption(custom_note: str = ""):
-    base = (
-        f"🔥 <b>{BRAND_NAME} — LIVE RADAR</b> 🔥\n"
-        "⚡ <i>Fresh Desk Broadcast • Discipline First</i>\n\n"
-        "🧭 Structure: <b>Clean Price Action &amp; Session Flow</b>\n"
-        "🛡️ Risk Guard: <b>Max 2% Per Entry • Hard Stop</b>\n"
-        "🕒 Timing: <b>PKT Active Window</b>\n\n"
+# =====================================================================
+# 4. USER & STATE HELPERS
+# =====================================================================
+def ensure_user(from_obj: dict) -> str:
+    uid = str(from_obj.get("id", "")).strip()
+    if not uid:
+        return ""
+    full_name = (
+        f"{from_obj.get('first_name', '')} {from_obj.get('last_name', '')}".strip()
+        or "Trader"
     )
-    if custom_note:
-        base += f"📝 <b>Note:</b> {custom_note}\n\n"
-    base += "👇 <b>Register &amp; Verify Inside Bot</b>"
-    return base
+    username = from_obj.get("username", "")
+    if uid not in STATE["users"]:
+        STATE["users"][uid] = {
+            "username": username,
+            "name": full_name,
+            "trader_id": None,
+            "status": "none",  # none | pending | verified | rejected
+            "joined_at": now_utc(),
+            "updated_at": now_utc(),
+            "submissions": 0,
+        }
+    else:
+        rec = STATE["users"][uid]
+        rec["name"] = full_name
+        if username:
+            rec["username"] = username
+        rec["updated_at"] = now_utc()
+    return uid
 
 
-def get_channel_chat_target():
-    if not CHANNEL_ID:
+def clear_pending(uid: str):
+    STATE["pending_action"].pop(uid, None)
+
+
+def set_pending(uid: str, mode: str, target_uid: str = None):
+    STATE["pending_action"][uid] = {"mode": mode, "target_uid": target_uid}
+
+
+# =====================================================================
+# 5. KEYBOARDS (UNIQUE HK TRADER OFFICIAL INTERFACE)
+# =====================================================================
+def main_menu_keyboard(uid: str):
+    rows = [
+        [
+            {"text": "📡 Live Desk Brief", "callback_data": "desk_signals"},
+            {"text": "🔗 Partner Access", "callback_data": "desk_affiliate"},
+        ],
+        [
+            {"text": "🪪 Verify Trader ID", "callback_data": "desk_verify"},
+            {"text": "📌 My Clearance", "callback_data": "desk_status"},
+        ],
+        [
+            {"text": "🛡️ Risk Protocol", "callback_data": "desk_rules"},
+            {"text": "📣 Channel Hub", "url": CHANNEL_INVITE},
+        ],
+        [
+            {"text": "📊 Telemetry", "callback_data": "desk_stats"},
+            {"text": "🧭 Setup Guide", "callback_data": "desk_help"},
+        ],
+    ]
+    if is_admin(uid):
+        rows.append([{"text": "⚙️ Admin Control Room", "callback_data": "admin_home"}])
+    return {"inline_keyboard": rows}
+
+
+def admin_keyboard():
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "🔥 Live Emoji Alert", "callback_data": "admin_post_emoji"},
+                {"text": "✍️ Custom Channel Post", "callback_data": "admin_custom_post"},
+            ],
+            [
+                {"text": "🖼️ Banner + Post", "callback_data": "admin_photo_post"},
+                {"text": "📢 Broadcast Users", "callback_data": "admin_broadcast"},
+            ],
+            [
+                {"text": "⏳ Pending Queue", "callback_data": "admin_pending"},
+                {"text": "👥 Users List", "callback_data": "admin_users"},
+            ],
+            [
+                {"text": "🔎 Channel Check", "callback_data": "admin_check_channel"},
+                {"text": "🌐 Webhook Info", "callback_data": "admin_webhook_info"},
+            ],
+            [
+                {"text": "🧾 Runtime Logs", "callback_data": "admin_logs"},
+                {"text": "⬅️ Main Menu", "callback_data": "desk_home"},
+            ],
+        ]
+    }
+
+
+def channel_cta_keyboard():
+    buttons = []
+    if AFFILIATE_URL.startswith("http"):
+        buttons.append([{"text": f"🚀 Join {BROKER_NAME}", "url": AFFILIATE_URL}])
+    if CHANNEL_INVITE.startswith("http"):
+        buttons.append([{"text": "📣 Official Channel", "url": CHANNEL_INVITE}])
+    return {"inline_keyboard": buttons} if buttons else None
+
+
+# =====================================================================
+# 6. LIVE EMOJI / CHANNEL POST BUILDERS
+# =====================================================================
+def build_live_emoji_post(custom_note: str = "", style: str = "radar") -> str:
+    fire = emoji_tag("fire", "🔥")
+    bolt = emoji_tag("bolt", "⚡")
+    target = emoji_tag("target", "🎯")
+    shield = emoji_tag("shield", "🛡️")
+    clock = emoji_tag("clock", "🕒")
+
+    if style == "session":
+        header = f"{bolt} <b>{escape_html(BRAND_NAME)} — SESSION OPEN</b> {bolt}"
+        body = (
+            f"{target} Focus: <b>Structure &amp; Liquidity Sweeps</b>\n"
+            f"{shield} Cap: <b>Max 2% / Position • Hard Stop</b>\n"
+            f"{clock} Zone: <b>PKT Active Desk</b>\n"
+        )
+    else:
+        header = f"{fire} <b>{escape_html(BRAND_NAME)} — LIVE RADAR</b> {fire}"
+        body = (
+            f"{target} Mode: <b>Clean Price Action &amp; Confirmation</b>\n"
+            f"{shield} Guard: <b>2 Consecutive Losses = Pause</b>\n"
+            f"{clock} Window: <b>PKT Verified Session</b>\n"
+        )
+
+    note_block = f"\n📝 <b>Desk Note:</b> {escape_html(custom_note)}\n" if custom_note else "\n"
+    return (
+        f"{header}\n"
+        f"<i>Independent Desk Dispatch • Discipline First</i>\n\n"
+        f"{body}"
+        f"{note_block}"
+        f"\n👇 <b>Open Partner Desk &amp; Verify Trader ID</b>"
+    )
+
+
+def resolve_channel_target():
+    val = (CHANNEL_ID or "").strip()
+    if not val:
         return None
-    if CHANNEL_ID.startswith("http://") or CHANNEL_ID.startswith("https://"):
+    if val.startswith("http://") or val.startswith("https://"):
         return None
-    return CHANNEL_ID
+    if re.fullmatch(r"-100\d{6,}", val) or val.startswith("@"):
+        return val
+    return None
 
 
-def send_channel_post(text: str):
-    target = get_channel_chat_target()
+def publish_channel_message(text: str, photo_url: str = ""):
+    target = resolve_channel_target()
     if not target:
         return (
             False,
-            "<code>CHANNEL_ID</code> mein invite link nahi, numeric <code>-100...</code> ID ya <code>@channelusername</code> hona chahiye.",
+            "Invalid <code>CHANNEL_ID</code>. Set numeric <code>-1002731802095</code> or <code>@username</code> in Vercel Env.",
         )
-    markup = {
-        "inline_keyboard": [
-            [{"text": "🌐 Open Partner Access", "url": AFFILIATE_URL}],
-            [{"text": "📣 Channel Invite", "url": CHANNEL_INVITE}],
-        ]
-    }
-    res = tg_call(
-        "sendMessage",
-        {
-            "chat_id": target,
-            "text": text,
-            "parse_mode": "HTML",
-            "reply_markup": markup,
-        },
-    )
-    if res.get("ok"):
-        STATE["stats"]["channel_posts"] += 1
-        log_event(f"Channel post sent to {target}")
-        return True, f"Channel (<code>{target}</code>) par live post publish ho gayi."
-    err = res.get("description") or res.get("error") or "Unknown Telegram error"
-    log_event(f"Channel post failed: {err}")
-    return False, f"Channel post fail: <code>{err}</code>"
+    markup = channel_cta_keyboard()
+    if photo_url:
+        res = send_photo(target, photo_url, text, reply_markup=markup)
+        if res.get("ok"):
+            STATE["stats"]["photo_posts"] += 1
+            STATE["stats"]["channel_posts"] += 1
+            log_event(f"Photo post published to {target}")
+            return True, f"Banner post live on <code>{target}</code>."
+    else:
+        res = send_msg(target, text, reply_markup=markup)
+        if res.get("ok"):
+            STATE["stats"]["channel_posts"] += 1
+            log_event(f"Text post published to {target}")
+            return True, f"Live emoji post published on <code>{target}</code>."
+
+    err = escape_html(str(res.get("description") or res.get("error") or "Unknown error"))
+    log_event(f"Channel publish failed: {err}")
+    return False, f"Publish failed: <code>{err}</code>"
 
 
-def check_channel_access():
-    target = get_channel_chat_target()
+def inspect_channel():
+    target = resolve_channel_target()
     if not target:
-        return False, "Invite link detected. Bot ko channel admin banao aur Vercel <code>CHANNEL_ID</code> mein <code>-100...</code> ID set karo."
-    chat_res = tg_call("getChat", {"chat_id": target})
-    if not chat_res.get("ok"):
-        return False, f"getChat failed: <code>{chat_res.get('description') or chat_res.get('error')}</code>"
-    title = chat_res.get("result", {}).get("title", "Channel")
-    me_res = tg_call("getMe", {})
-    bot_id = me_res.get("result", {}).get("id")
+        return False, "Set <code>CHANNEL_ID</code> to <code>-1002731802095</code> (not invite link)."
+    chat = tg_call("getChat", {"chat_id": target})
+    if not chat.get("ok"):
+        err = escape_html(str(chat.get("description") or chat.get("error")))
+        return False, f"getChat failed: <code>{err}</code>"
+    title = escape_html(chat.get("result", {}).get("title", "Channel"))
+    me = tg_call("getMe", {})
+    bot_id = me.get("result", {}).get("id")
+    role = "unknown"
     if bot_id:
         mem = tg_call("getChatMember", {"chat_id": target, "user_id": bot_id})
-        status = mem.get("result", {}).get("status", "unknown")
-        return True, f"Connected to <b>{title}</b> (<code>{target}</code>) • Bot role: <b>{status}</b>"
-    return True, f"Connected to <b>{title}</b> (<code>{target}</code>)"
+        role = mem.get("result", {}).get("status", "unknown")
+    return True, f"Channel: <b>{title}</b> (<code>{target}</code>)\nBot Status: <b>{escape_html(role)}</b>"
 
 
-def send_partner_card(chat_id):
-    text = (
-        "🔗 <b>Official Partner Access</b>\n"
-        "Naya trading account neeche wale button se create karo, phir <b>Verify ID</b> dabao:\n\n"
-        f"<code>{AFFILIATE_URL}</code>"
-    )
-    markup = {
-        "inline_keyboard": [
-            [{"text": "🚀 Register Via Partner Link", "url": AFFILIATE_URL}],
-            [{"text": "✅ Submit Trader ID", "callback_data": "desk_verify"}],
-            [{"text": "⬅️ Back to Menu", "callback_data": "desk_home"}],
-        ]
-    }
-    return send_msg(chat_id, text, reply_markup=markup)
-
-
+# =====================================================================
+# 7. CALLBACK HANDLER
+# =====================================================================
 def handle_callback(cb: dict):
     STATE["stats"]["callbacks"] += 1
-    cb_id = cb["id"]
+    cb_id = cb.get("id", "")
     data = cb.get("data", "")
     msg = cb.get("message", {})
     chat_id = msg.get("chat", {}).get("id")
     msg_id = msg.get("message_id")
-    from_obj = cb.get("from", {})
-    uid = ensure_user(from_obj)
+    uid = ensure_user(cb.get("from", {}))
+    if not uid or not chat_id:
+        return
 
     if data == "desk_home":
+        clear_pending(uid)
         answer_cb(cb_id)
         edit_msg(
             chat_id,
             msg_id,
-            f"⚡ <b>{BRAND_NAME} — CONTROL DESK</b>\nApna action select karo:",
+            f"⚡ <b>{escape_html(BRAND_NAME)}</b>\nSelect an action from your control desk:",
             reply_markup=main_menu_keyboard(uid),
         )
         return
 
     if data == "desk_signals":
-        answer_cb(cb_id, "Session brief loaded")
+        answer_cb(cb_id, "Desk brief updated")
         text = (
-            "📊 <b>Session Brief</b>\n"
-            "• Focus: Clean liquidity &amp; candle confirmation\n"
-            "• Risk Rule: 1–2% max per position\n"
-            "• Discipline: 2 losses = session pause\n"
-            "• Access: Verified partner ID required for VIP alerts"
+            "📡 <b>Live Desk Brief</b>\n"
+            "• Pairs: Clean liquidity &amp; candle confirmation\n"
+            "• Entry: Wait for close + spread check\n"
+            "• Guard: Max 2% risk, no revenge trades\n"
+            "• Access: Verified Trader ID required for VIP"
         )
         edit_msg(chat_id, msg_id, text, reply_markup=main_menu_keyboard(uid))
         return
 
     if data == "desk_affiliate":
-        answer_cb(cb_id, "Partner link ready")
-        send_partner_card(chat_id)
+        answer_cb(cb_id, "Partner access ready")
+        markup = {
+            "inline_keyboard": [
+                [{"text": f"🚀 Open {BROKER_NAME}", "url": AFFILIATE_URL}],
+                [{"text": "🪪 Submit Trader ID", "callback_data": "desk_verify"}],
+                [{"text": "⬅️ Back", "callback_data": "desk_home"}],
+            ]
+        }
+        send_msg(
+            chat_id,
+            "🔗 <b>Official Partner Access</b>\n"
+            "Create your account via the button below, then submit your numeric ID:\n"
+            f"<code>{escape_html(AFFILIATE_URL)}</code>",
+            reply_markup=markup,
+        )
         return
 
     if data == "desk_verify":
-        STATE["awaiting_id"].add(uid)
-        answer_cb(cb_id, "Enter numeric ID")
+        set_pending(uid, "await_trader_id")
+        answer_cb(cb_id, "Send numeric ID")
         send_msg(
             chat_id,
-            "✅ <b>Trader ID Verification</b>\n"
-            "Apna numeric Trading ID is chat mein bhej do (sirf digits, kam az kam 5 numbers).",
+            "🪪 <b>Trader ID Verification</b>\n"
+            "Send your numeric trading ID now (digits only, 5–20 chars).\n"
+            "Type <code>/cancel</code> to abort.",
         )
         return
 
@@ -289,10 +425,11 @@ def handle_callback(cb: dict):
         u = STATE["users"].get(uid, {})
         answer_cb(cb_id)
         text = (
-            "🪪 <b>Your Desk Status</b>\n"
-            f"• Telegram ID: <code>{uid}</code>\n"
-            f"• Trader ID: <code>{u.get('trader_id') or 'Not submitted'}</code>\n"
-            f"• Status: <b>{u.get('status', 'none').upper()}</b>"
+            "📌 <b>Your Clearance Status</b>\n"
+            f"• User ID: <code>{uid}</code>\n"
+            f"• Trader ID: <code>{escape_html(u.get('trader_id') or 'Not submitted')}</code>\n"
+            f"• Status: <b>{escape_html((u.get('status') or 'none').upper())}</b>\n"
+            f"• Support: {escape_html(SUPPORT_HANDLE)}"
         )
         edit_msg(chat_id, msg_id, text, reply_markup=main_menu_keyboard(uid))
         return
@@ -300,26 +437,27 @@ def handle_callback(cb: dict):
     if data == "desk_rules":
         answer_cb(cb_id)
         text = (
-            "📜 <b>Desk Rules</b>\n"
-            "1. Partner link se account register karo\n"
-            "2. Apna numeric ID verify karwao\n"
-            "3. Over-trading aur revenge entries se bachein"
+            "🛡️ <b>Risk Protocol</b>\n"
+            "1. Register using the official partner link\n"
+            "2. Verify your numeric Trader ID\n"
+            "3. Respect daily loss limits &amp; session hours"
         )
         edit_msg(chat_id, msg_id, text, reply_markup=main_menu_keyboard(uid))
         return
 
     if data == "desk_stats":
         st = STATE["stats"]
-        verified_count = sum(1 for v in STATE["users"].values() if v.get("status") == "verified")
-        pending_count = sum(1 for v in STATE["users"].values() if v.get("status") == "pending")
+        users = STATE["users"].values()
+        verified = sum(1 for x in users if x.get("status") == "verified")
+        pending = sum(1 for x in users if x.get("status") == "pending")
         answer_cb(cb_id)
         text = (
-            "📈 <b>Live Telemetry</b>\n"
-            f"• Total Users: <b>{len(STATE['users'])}</b>\n"
-            f"• Verified: <b>{verified_count}</b>\n"
-            f"• Pending: <b>{pending_count}</b>\n"
-            f"• Starts: <b>{st['starts']}</b>\n"
-            f"• Channel Posts: <b>{st['channel_posts']}</b>"
+            "📊 <b>Desk Telemetry</b>\n"
+            f"• Tracked Users: <b>{len(STATE['users'])}</b>\n"
+            f"• Verified: <b>{verified}</b> | Pending: <b>{pending}</b>\n"
+            f"• /start Hits: <b>{st['starts']}</b>\n"
+            f"• Channel Posts: <b>{st['channel_posts']}</b>\n"
+            f"• Broadcasts: <b>{st['broadcasts']}</b>"
         )
         edit_msg(chat_id, msg_id, text, reply_markup=main_menu_keyboard(uid))
         return
@@ -327,245 +465,338 @@ def handle_callback(cb: dict):
     if data == "desk_help":
         answer_cb(cb_id)
         text = (
-            "❓ <b>How It Works</b>\n"
-            "1. <b>Partner Link</b> se join karo\n"
-            "2. <b>Verify ID</b> mein apna numeric ID bhejo\n"
-            "3. Admin approval ke baad <b>My Status</b> mein VERIFIED show hoga"
+            "🧭 <b>Setup Guide</b>\n"
+            "1. Tap <b>Partner Access</b> and create account\n"
+            "2. Tap <b>Verify Trader ID</b> and send digits\n"
+            "3. Wait for Admin approval, then check <b>My Clearance</b>"
         )
         edit_msg(chat_id, msg_id, text, reply_markup=main_menu_keyboard(uid))
         return
 
-    # Admin callbacks
-    if data.startswith("admin_"):
-        if not is_admin(uid):
-            answer_cb(cb_id, "Admin only", show_alert=True)
-            return
-
-        if data == "admin_home":
-            answer_cb(cb_id)
-            edit_msg(
-                chat_id,
-                msg_id,
-                "🛠️ <b>Admin Control Room</b>\nChannel, broadcasts aur verifications manage karo:",
-                reply_markup=admin_keyboard(),
-            )
-            return
-
-        if data == "admin_post_emoji":
-            ok, info = send_channel_post(build_live_emoji_caption())
-            answer_cb(cb_id, "Published!" if ok else "Failed", show_alert=not ok)
-            send_msg(chat_id, f"{'✅' if ok else '⚠️'} {info}", reply_markup=admin_keyboard())
-            return
-
-        if data == "admin_custom_post":
-            STATE["awaiting_custom_post"].add(uid)
-            answer_cb(cb_id)
-            send_msg(chat_id, "✍️ Channel ke liye custom text bhejo (HTML supported):")
-            return
-
-        if data == "admin_broadcast":
-            STATE["awaiting_broadcast"].add(uid)
-            answer_cb(cb_id)
-            send_msg(chat_id, "📢 Sab users ko bhejne wala message likho:")
-            return
-
-        if data == "admin_pending":
-            answer_cb(cb_id)
-            pending = [(k, v) for k, v in STATE["users"].items() if v.get("status") == "pending"]
-            if not pending:
-                send_msg(chat_id, "📭 Koi pending verification nahi hai.", reply_markup=admin_keyboard())
-                return
-            for target_uid, info in pending[:10]:
-                kb = {
-                    "inline_keyboard": [
-                        [
-                            {"text": "✅ Approve", "callback_data": f"approve_{target_uid}"},
-                            {"text": "❌ Reject", "callback_data": f"reject_{target_uid}"},
-                        ]
-                    ]
-                }
-                send_msg(
-                    chat_id,
-                    f"⏳ User <code>{target_uid}</code> (@{info.get('username') or 'none'})\nTrader ID: <code>{info.get('trader_id')}</code>",
-                    reply_markup=kb,
-                )
-            return
-
-        if data == "admin_check_channel":
-            ok, info = check_channel_access()
-            answer_cb(cb_id, "OK" if ok else "Check", show_alert=not ok)
-            send_msg(chat_id, f"{'✅' if ok else '⚠️'} {info}", reply_markup=admin_keyboard())
-            return
-
-        if data == "admin_logs":
-            answer_cb(cb_id)
-            logs = "\n".join(STATE["recent_logs"]) if STATE["recent_logs"] else "No logs yet."
-            send_msg(chat_id, f"📋 <b>Recent Logs</b>\n<pre>{logs}</pre>", reply_markup=admin_keyboard())
-            return
-
-    if data.startswith("approve_") or data.startswith("reject_"):
-        if not is_admin(uid):
-            answer_cb(cb_id, "Admin only", show_alert=True)
-            return
-        action, target_uid = data.split("_", 1)
-        user_rec = STATE["users"].get(target_uid)
-        if not user_rec:
-            answer_cb(cb_id, "User not found", show_alert=True)
-            return
-        if action == "approve":
-            user_rec["status"] = "verified"
-            STATE["stats"]["verifications_approved"] += 1
-            send_msg(target_uid, f"🎉 Mubarak! Tumhari Trader ID <code>{user_rec.get('trader_id')}</code> verify ho gayi hai.")
-            answer_cb(cb_id, "Approved")
-            edit_msg(chat_id, msg_id, f"✅ Approved <code>{target_uid}</code> (ID: <code>{user_rec.get('trader_id')}</code>)")
-        else:
-            user_rec["status"] = "rejected"
-            send_msg(target_uid, "⚠️ Tumhari Trader ID verification reject hui. Dobara partner link check kar ke /verify bhejo.")
-            answer_cb(cb_id, "Rejected")
-            edit_msg(chat_id, msg_id, f"❌ Rejected <code>{target_uid}</code>")
+    # Admin actions
+    if not is_admin(uid):
+        answer_cb(cb_id, "Admin access only", show_alert=True)
         return
 
+    if data == "admin_home":
+        clear_pending(uid)
+        answer_cb(cb_id)
+        edit_msg(
+            chat_id,
+            msg_id,
+            f"⚙️ <b>{escape_html(BRAND_NAME)} — ADMIN CONTROL ROOM</b>\n"
+            f"Channel: <code>{escape_html(CHANNEL_ID)}</code>",
+            reply_markup=admin_keyboard(),
+        )
+        return
 
-def handle_message(msg: dict):
-    chat_id = msg["chat"]["id"]
-    from_obj = msg.get("from", {})
-    uid = ensure_user(from_obj)
-    text = (msg.get("text") or "").strip()
-
-    # Admin states
-    if is_admin(uid) and uid in STATE["awaiting_custom_post"]:
-        STATE["awaiting_custom_post"].discard(uid)
-        ok, info = send_channel_post(build_live_emoji_caption(text))
+    if data == "admin_post_emoji":
+        ok, info = publish_channel_message(build_live_emoji_post(style="radar"))
+        answer_cb(cb_id, "Published!" if ok else "Failed", show_alert=not ok)
         send_msg(chat_id, f"{'✅' if ok else '⚠️'} {info}", reply_markup=admin_keyboard())
         return
 
-    if is_admin(uid) and uid in STATE["awaiting_broadcast"]:
-        STATE["awaiting_broadcast"].discard(uid)
-        sent = 0
-        for target_uid in list(STATE["users"].keys()):
-            res = send_msg(target_uid, f"📢 <b>Desk Announcement</b>\n\n{text}")
-            if res.get("ok"):
-                sent += 1
-        STATE["stats"]["broadcasts"] += 1
-        log_event(f"Broadcast sent to {sent} users")
-        send_msg(chat_id, f"✅ Broadcast complete: <b>{sent}</b> users ko deliver hua.", reply_markup=admin_keyboard())
+    if data == "admin_custom_post":
+        set_pending(uid, "await_channel_text")
+        answer_cb(cb_id)
+        send_msg(chat_id, "✍️ Send custom text for the channel (or <code>/cancel</code>):")
         return
+
+    if data == "admin_photo_post":
+        set_pending(uid, "await_photo_url")
+        answer_cb(cb_id)
+        send_msg(chat_id, "🖼️ Send direct image HTTPS URL for the channel banner (or <code>/cancel</code>):")
+        return
+
+    if data == "admin_broadcast":
+        set_pending(uid, "await_broadcast")
+        answer_cb(cb_id)
+        send_msg(chat_id, "📢 Send broadcast message for all tracked users (or <code>/cancel</code>):")
+        return
+
+    if data == "admin_pending":
+        answer_cb(cb_id)
+        pending_items = [(k, v) for k, v in STATE["users"].items() if v.get("status") == "pending"]
+        if not pending_items:
+            send_msg(chat_id, "📭 No pending verifications.", reply_markup=admin_keyboard())
+            return
+        for target_uid, info in pending_items[:10]:
+            kb = {
+                "inline_keyboard": [
+                    [
+                        {"text": "✅ Approve", "callback_data": f"ver_approve_{target_uid}"},
+                        {"text": "❌ Reject", "callback_data": f"ver_reject_{target_uid}"},
+                    ],
+                    [{"text": "✉️ Direct DM", "callback_data": f"ver_dm_{target_uid}"}],
+                ]
+            }
+            send_msg(
+                chat_id,
+                f"⏳ <b>Pending Verification</b>\n"
+                f"User: <code>{target_uid}</code> (@{escape_html(info.get('username') or 'none')})\n"
+                f"Trader ID: <code>{escape_html(str(info.get('trader_id')))}</code>",
+                reply_markup=kb,
+            )
+        return
+
+    if data == "admin_users":
+        answer_cb(cb_id)
+        if not STATE["users"]:
+            send_msg(chat_id, "No users recorded yet.", reply_markup=admin_keyboard())
+            return
+        lines = []
+        for k, v in list(STATE["users"].items())[-15:]:
+            lines.append(
+                f"• <code>{k}</code> | {escape_html(v.get('status', 'none'))} | ID: <code>{escape_html(str(v.get('trader_id') or '-'))}</code>"
+            )
+        send_msg(chat_id, "👥 <b>Recent Users</b>\n" + "\n".join(lines), reply_markup=admin_keyboard())
+        return
+
+    if data == "admin_check_channel":
+        ok, info = inspect_channel()
+        answer_cb(cb_id, "OK" if ok else "Check", show_alert=not ok)
+        send_msg(chat_id, f"{'✅' if ok else '⚠️'} {info}", reply_markup=admin_keyboard())
+        return
+
+    if data == "admin_webhook_info":
+        info_res = tg_call("getWebhookInfo", {})
+        answer_cb(cb_id)
+        res = info_res.get("result", {})
+        text = (
+            "🌐 <b>Webhook Status</b>\n"
+            f"• URL: <code>{escape_html(res.get('url') or 'NOT SET')}</code>\n"
+            f"• Pending: <b>{res.get('pending_update_count', 0)}</b>\n"
+            f"• Last Error: <code>{escape_html(res.get('last_error_message') or 'None')}</code>"
+        )
+        send_msg(chat_id, text, reply_markup=admin_keyboard())
+        return
+
+    if data == "admin_logs":
+        answer_cb(cb_id)
+        logs = "\n".join(STATE["recent_logs"]) if STATE["recent_logs"] else "No logs yet."
+        send_msg(chat_id, f"🧾 <b>Runtime Logs</b>\n<pre>{escape_html(logs[-3500:])}</pre>", reply_markup=admin_keyboard())
+        return
+
+    if data.startswith("ver_approve_") or data.startswith("ver_reject_") or data.startswith("ver_dm_"):
+        parts = data.split("_", 2)
+        action, target_uid = parts[1], parts[2]
+        rec = STATE["users"].get(target_uid)
+        if not rec:
+            answer_cb(cb_id, "User not found", show_alert=True)
+            return
+        if action == "approve":
+            rec["status"] = "verified"
+            STATE["stats"]["verifications_approved"] += 1
+            send_msg(target_uid, f"🎉 Verified! Your Trader ID <code>{escape_html(str(rec.get('trader_id')))}</code> is approved.")
+            answer_cb(cb_id, "Approved")
+            edit_msg(chat_id, msg_id, f"✅ Approved <code>{target_uid}</code> (ID: <code>{escape_html(str(rec.get('trader_id')))}</code>)")
+        elif action == "reject":
+            rec["status"] = "rejected"
+            STATE["stats"]["verifications_rejected"] += 1
+            send_msg(target_uid, "⚠️ Verification rejected. Check partner link and resubmit via /verify.")
+            answer_cb(cb_id, "Rejected")
+            edit_msg(chat_id, msg_id, f"❌ Rejected <code>{target_uid}</code>")
+        elif action == "dm":
+            set_pending(uid, "await_dm", target_uid=target_uid)
+            answer_cb(cb_id)
+            send_msg(chat_id, f"✉️ Send message to DM user <code>{target_uid}</code> (or <code>/cancel</code>):")
+
+
+# =====================================================================
+# 8. MESSAGE HANDLER
+# =====================================================================
+def handle_message(msg: dict):
+    chat = msg.get("chat", {})
+    chat_id = chat.get("id")
+    uid = ensure_user(msg.get("from", {}))
+    if not uid or not chat_id:
+        return
+    text = (msg.get("text") or "").strip()
+
+    if text == "/cancel":
+        clear_pending(uid)
+        send_msg(chat_id, "❎ Action cancelled.", reply_markup=main_menu_keyboard(uid))
+        return
+
+    pending = STATE["pending_action"].get(uid)
+    if pending:
+        mode = pending.get("mode")
+        if mode == "await_trader_id":
+            if re.fullmatch(r"\d{5,20}", text):
+                clear_pending(uid)
+                rec = STATE["users"][uid]
+                rec["trader_id"] = text
+                rec["status"] = "pending"
+                rec["submissions"] = int(rec.get("submissions", 0)) + 1
+                STATE["stats"]["verifications_submitted"] += 1
+                log_event(f"Verification submitted by {uid}: {text}")
+                send_msg(
+                    chat_id,
+                    f"⏳ Trader ID <code>{escape_html(text)}</code> queued for review.",
+                    reply_markup=main_menu_keyboard(uid),
+                )
+                kb = {
+                    "inline_keyboard": [
+                        [
+                            {"text": "✅ Approve", "callback_data": f"ver_approve_{uid}"},
+                            {"text": "❌ Reject", "callback_data": f"ver_reject_{uid}"},
+                        ],
+                        [{"text": "✉️ Direct DM", "callback_data": f"ver_dm_{uid}"}],
+                    ]
+                }
+                send_msg(
+                    ADMIN_ID,
+                    f"🆕 <b>Verification Request</b>\n"
+                    f"User: <code>{uid}</code> (@{escape_html(rec.get('username') or 'none')})\n"
+                    f"Trader ID: <code>{escape_html(text)}</code>",
+                    reply_markup=kb,
+                )
+            else:
+                send_msg(chat_id, "⚠️ Enter digits only (5–20 characters) or /cancel.")
+            return
+
+        if is_admin(uid):
+            if mode == "await_channel_text":
+                clear_pending(uid)
+                ok, info = publish_channel_message(build_live_emoji_post(custom_note=text, style="session"))
+                send_msg(chat_id, f"{'✅' if ok else '⚠️'} {info}", reply_markup=admin_keyboard())
+                return
+            if mode == "await_photo_url":
+                clear_pending(uid)
+                if not (text.startswith("https://") or text.startswith("http://")):
+                    send_msg(chat_id, "⚠️ Send a valid http/https image URL.", reply_markup=admin_keyboard())
+                    return
+                ok, info = publish_channel_message(build_live_emoji_post(style="radar"), photo_url=text)
+                send_msg(chat_id, f"{'✅' if ok else '⚠️'} {info}", reply_markup=admin_keyboard())
+                return
+            if mode == "await_broadcast":
+                clear_pending(uid)
+                delivered = 0
+                failed = 0
+                for target_uid in list(STATE["users"].keys()):
+                    res = send_msg(target_uid, f"📢 <b>{escape_html(BRAND_NAME)}</b>\n\n{escape_html(text)}")
+                    if res.get("ok"):
+                        delivered += 1
+                    else:
+                        failed += 1
+                    time.sleep(0.05)
+                STATE["stats"]["broadcasts"] += 1
+                log_event(f"Broadcast: {delivered} ok, {failed} fail")
+                send_msg(chat_id, f"📢 Delivered: <b>{delivered}</b> | Failed: <b>{failed}</b>", reply_markup=admin_keyboard())
+                return
+            if mode == "await_dm":
+                target_uid = pending.get("target_uid")
+                clear_pending(uid)
+                res = send_msg(target_uid, f"✉️ <b>Admin Message</b>\n\n{escape_html(text)}")
+                send_msg(chat_id, "✅ DM sent." if res.get("ok") else "⚠️ DM failed.", reply_markup=admin_keyboard())
+                return
 
     # Commands
     if text in ("/start", "/menu"):
         STATE["stats"]["starts"] += 1
         log_event(f"/start by {uid}")
-        greeting = (
-            f"⚡ <b>{BRAND_NAME}</b>\n"
-            "Welcome bhai — clean desk workflow active hai.\n\n"
-            "• Partner link se account banao\n"
-            "• Trader ID verify karwao\n"
-            "• Approval ke baad session alerts lo"
+        welcome = (
+            f"⚡ <b>{escape_html(BRAND_NAME)}</b>\n"
+            "Welcome — your desk control interface is live.\n\n"
+            "• Register via partner link\n"
+            "• Verify numeric Trader ID\n"
+            "• Receive approved session access"
         )
-        send_msg(chat_id, greeting, reply_markup=main_menu_keyboard(uid))
+        send_msg(chat_id, welcome, reply_markup=main_menu_keyboard(uid))
         return
 
     if text == "/verify":
-        STATE["awaiting_id"].add(uid)
-        send_msg(chat_id, "✅ Apna numeric Trading ID bhejo (sirf numbers).")
+        set_pending(uid, "await_trader_id")
+        send_msg(chat_id, "🪪 Send your numeric Trader ID (digits only).")
         return
 
     if text == "/status":
         u = STATE["users"].get(uid, {})
         send_msg(
             chat_id,
-            f"🪪 Status: <b>{u.get('status', 'none').upper()}</b> | ID: <code>{u.get('trader_id') or 'none'}</code>",
+            f"📌 Status: <b>{escape_html((u.get('status') or 'none').upper())}</b> | ID: <code>{escape_html(str(u.get('trader_id') or 'none'))}</code>",
             reply_markup=main_menu_keyboard(uid),
         )
         return
 
     if text.startswith("/post"):
         if not is_admin(uid):
-            send_msg(chat_id, "⛔ Sirf Admin yeh command chala sakta hai.")
+            send_msg(chat_id, "⛔ Admin only.")
             return
-        custom = text[5:].strip()
-        ok, info = send_channel_post(build_live_emoji_caption(custom))
+        note = text[5:].strip()
+        ok, info = publish_channel_message(build_live_emoji_post(custom_note=note, style="session"))
         send_msg(chat_id, f"{'✅' if ok else '⚠️'} {info}", reply_markup=admin_keyboard())
         return
 
-    # User awaiting Trader ID
-    if uid in STATE["awaiting_id"]:
-        if text.isdigit() and len(text) >= 5:
-            STATE["awaiting_id"].discard(uid)
-            STATE["users"][uid]["trader_id"] = text
-            STATE["users"][uid]["status"] = "pending"
-            STATE["stats"]["verifications_submitted"] += 1
-            log_event(f"User {uid} submitted ID {text}")
-            send_msg(
-                chat_id,
-                f"⏳ ID <code>{text}</code> pending review mein chali gayi. Admin approve karte hi notify milega.",
-                reply_markup=main_menu_keyboard(uid),
-            )
-            if ADMIN_ID:
-                kb = {
-                    "inline_keyboard": [
-                        [
-                            {"text": "✅ Approve", "callback_data": f"approve_{uid}"},
-                            {"text": "❌ Reject", "callback_data": f"reject_{uid}"},
-                        ]
-                    ]
-                }
-                send_msg(
-                    ADMIN_ID,
-                    f"🆕 <b>Verification Request</b>\nUser: <code>{uid}</code> (@{from_obj.get('username') or 'none'})\nTrader ID: <code>{text}</code>",
-                    reply_markup=kb,
-                )
-        else:
-            send_msg(chat_id, "⚠️ Sirf numbers mein Trader ID bhejo (kam az kam 5 digits).")
+    if text.startswith("/setwebhook ") and is_admin(uid):
+        hook_url = text.split(" ", 1)[1].strip()
+        res = tg_call("setWebhook", {"url": hook_url})
+        send_msg(chat_id, f"<pre>{escape_html(json.dumps(res, indent=2))}</pre>", reply_markup=admin_keyboard())
         return
 
-    send_msg(
-        chat_id,
-        "Neeche diye gaye buttons use karo ya /start dabao.",
-        reply_markup=main_menu_keyboard(uid),
-    )
+    send_msg(chat_id, "Use the control buttons below or send /start.", reply_markup=main_menu_keyboard(uid))
 
 
 def process_update(update: dict):
+    if not isinstance(update, dict):
+        return
     if "callback_query" in update:
         handle_callback(update["callback_query"])
     elif "message" in update:
         handle_message(update["message"])
+    elif "edited_message" in update:
+        handle_message(update["edited_message"])
 
 
+# =====================================================================
+# 9. VERCEL SERVERLESS ENTRYPOINT
+# =====================================================================
 try:
     from http.server import BaseHTTPRequestHandler
 
     class handler(BaseHTTPRequestHandler):
-        def do_GET(self):
-            self.send_response(200)
+        def _json(self, code: int, payload: dict):
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
             self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            body = {
-                "ok": True,
-                "brand": BRAND_NAME,
-                "has_token": bool(BOT_TOKEN),
-                "has_admin": bool(ADMIN_ID),
-                "channel_configured": bool(CHANNEL_ID),
-                "stats": STATE["stats"],
-            }
-            self.wfile.write(json.dumps(body).encode("utf-8"))
+            self.wfile.write(body)
+
+        def do_GET(self):
+            parsed = urlparse(self.path)
+            qs = parse_qs(parsed.query)
+            action = (qs.get("action") or ["health"])[0]
+
+            if action == "set_webhook" and qs.get("url"):
+                target_url = qs["url"][0]
+                res = tg_call("setWebhook", {"url": target_url})
+                self._json(200, {"ok": True, "webhook": res})
+                return
+
+            self._json(
+                200,
+                {
+                    "ok": True,
+                    "brand": BRAND_NAME,
+                    "token_configured": bool(BOT_TOKEN and ":" in BOT_TOKEN),
+                    "admin_configured": bool(ADMIN_ID),
+                    "channel_configured": bool(resolve_channel_target()),
+                    "stats": STATE["stats"],
+                },
+            )
 
         def do_POST(self):
-            length = int(self.headers.get("Content-Length", 0))
-            raw = self.rfile.read(length) if length else b"{}"
+            length = int(self.headers.get("Content-Length", 0) or 0)
+            raw = self.rfile.read(length) if length > 0 else b"{}"
             try:
                 update = json.loads(raw.decode("utf-8"))
                 process_update(update)
             except Exception as exc:
-                log_event(f"POST error: {exc}")
-                self.send_response(500)
-                self.end_headers()
-                self.wfile.write(json.dumps({"ok": False, "error": str(exc)}).encode("utf-8"))
+                STATE["stats"]["errors"] += 1
+                log_event(f"POST crash: {exc}")
+                self._json(500, {"ok": False, "error": str(exc)})
                 return
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(b'{"ok":true}')
+            self._json(200, {"ok": True})
 except ImportError:
     pass
