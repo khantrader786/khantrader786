@@ -5,32 +5,40 @@ import random
 import sqlite3
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
-from telegram.ext import ApplicationBuilder, CommandHandler, CallbackQueryHandler, MessageHandler, ContextTypes, filters
+from telegram import (
+    Update,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    LinkPreviewOptions,
+)
+from telegram.ext import (
+    ApplicationBuilder,
+    CommandHandler,
+    CallbackQueryHandler,
+    MessageHandler,
+    ContextTypes,
+    filters,
+)
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "9213504257:AAGsGjfRyS0WVv3giOoCWjoZGcCNBS87erw").strip()
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
 CHANNEL_ID = os.getenv("CHANNEL_ID", "").strip()
 
 OWNER_USERNAME = "@HK_OFFICIIAL"
+OWNER_URL = "https://t.me/HK_OFFICIIAL"
 CHANNEL_URL = "https://t.me/+a8mLX6BHJ0BmMGY8"
 BROKER_LINK = "https://broker-qx.pro/?lid=2091962"
-BOT_URL = os.getenv("BOT_URL", "https://t.me/HK_OFFICIIAL")
-
 DB_PATH = "/tmp/hk_bot.db"
 
-ASSETS = [
-    "EUR/USD (OTC)",
-    "GBP/USD (Live Market)",
-    "USD/JPY (OTC)",
-    "AUD/CAD (OTC)",
-    "USD/CHF (OTC)",
-]
+NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
+
+ASSETS_OTC = ["EUR/USD (OTC)", "USD/JPY (OTC)", "AUD/CAD (OTC)", "USD/CHF (OTC)"]
+ASSETS_ALL = ASSETS_OTC + ["GBP/USD (Live Market)", "EUR/GBP (Live Market)"]
 SETUPS = [
-    "EMA(5/14) bullish cross near demand zone + rejection wick",
-    "Liquidity sweep + strong volume reversal",
-    "1m breakout retest with RSI confirmation",
-    "Key S/R bounce + engulfing candle",
+    "EMA(5/14) crossover + demand rejection wick",
+    "Liquidity sweep + volume reversal confirmation",
+    "1m breakout retest with RSI momentum shift",
+    "Key S/R zone bounce + engulfing candle",
 ]
 
 
@@ -43,7 +51,10 @@ def init_db():
             user_id INTEGER PRIMARY KEY,
             trader_id TEXT,
             vip INTEGER DEFAULT 0,
-            awaiting_id INTEGER DEFAULT 0
+            awaiting_id INTEGER DEFAULT 0,
+            otc_count INTEGER DEFAULT 0,
+            live_count INTEGER DEFAULT 0,
+            future_count INTEGER DEFAULT 0
         )
         """
     )
@@ -64,12 +75,29 @@ def init_db():
 def get_user(user_id: int):
     conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
-    cur.execute("SELECT trader_id, vip, awaiting_id FROM users WHERE user_id = ?", (user_id,))
+    cur.execute(
+        "SELECT trader_id, vip, awaiting_id, otc_count, live_count, future_count FROM users WHERE user_id = ?",
+        (user_id,),
+    )
     row = cur.fetchone()
     conn.close()
     if not row:
-        return {"trader_id": None, "vip": 0, "awaiting_id": 0}
-    return {"trader_id": row[0], "vip": row[1], "awaiting_id": row[2]}
+        return {
+            "trader_id": None,
+            "vip": 0,
+            "awaiting_id": 0,
+            "otc_count": 0,
+            "live_count": 0,
+            "future_count": 0,
+        }
+    return {
+        "trader_id": row[0],
+        "vip": row[1],
+        "awaiting_id": row[2],
+        "otc_count": row[3],
+        "live_count": row[4],
+        "future_count": row[5],
+    }
 
 
 def set_user_field(user_id: int, field: str, value):
@@ -77,6 +105,15 @@ def set_user_field(user_id: int, field: str, value):
     cur = conn.cursor()
     cur.execute("INSERT OR IGNORE INTO users (user_id) VALUES (?)", (user_id,))
     cur.execute(f"UPDATE users SET {field} = ? WHERE user_id = ?", (value, user_id))
+    conn.commit()
+    conn.close()
+
+
+def inc_user_count(user_id: int, field: str):
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute("INSERT OR IGNORE INTO users (user_id) VALUES (?)", (user_id,))
+    cur.execute(f"UPDATE users SET {field} = {field} + 1 WHERE user_id = ?", (user_id,))
     conn.commit()
     conn.close()
 
@@ -93,100 +130,147 @@ def get_stats():
 def add_result(is_win: bool):
     conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
-    if is_win:
-        cur.execute("UPDATE stats SET wins = wins + 1 WHERE id = 1")
-    else:
-        cur.execute("UPDATE stats SET losses = losses + 1 WHERE id = 1")
+    col = "wins" if is_win else "losses"
+    cur.execute(f"UPDATE stats SET {col} = {col} + 1 WHERE id = 1")
     conn.commit()
     conn.close()
 
 
-def vip_main_menu() -> InlineKeyboardMarkup:
+def main_menu() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [
-            InlineKeyboardButton("👤 MY PROFILE", callback_data="profile"),
-            InlineKeyboardButton("✅ VERIFY TRADER ID", callback_data="verify_id"),
+            InlineKeyboardButton("🪪 HK Profile", callback_data="profile"),
+            InlineKeyboardButton("✔️ Verify ID", callback_data="verify_id"),
         ],
         [
-            InlineKeyboardButton("⚡ OTC LIVE SIGNALS", callback_data="sig_otc"),
-            InlineKeyboardButton("📈 ANALYSIS SIGNALS", callback_data="sig_analysis"),
+            InlineKeyboardButton("⚡ OTC Desk", callback_data="sig_otc"),
+            InlineKeyboardButton("📉 Live Chart Desk", callback_data="sig_analysis"),
         ],
         [
-            InlineKeyboardButton("🔮 FUTURE SIGNALS", callback_data="sig_future"),
-            InlineKeyboardButton("📋 FUTURE LIST", callback_data="future_list"),
+            InlineKeyboardButton("🧭 Future Calls", callback_data="sig_future"),
+            InlineKeyboardButton("🗂️ Signal Sheet", callback_data="future_list"),
         ],
         [
-            InlineKeyboardButton("🎯 PERSONAL SESSIONS", callback_data="personal"),
-            InlineKeyboardButton("🛡️ LOSS RECOVERY", callback_data="recovery"),
+            InlineKeyboardButton("🎙️ 1-on-1 Desk", callback_data="personal"),
+            InlineKeyboardButton("🧯 Drawdown Guard", callback_data="recovery"),
         ],
         [
-            InlineKeyboardButton("💎 HK PREMIUM VIP", callback_data="vip_join"),
-            InlineKeyboardButton("📜 TRADING RULES", callback_data="rules"),
+            InlineKeyboardButton("🛠️ Setup Guide", callback_data="how_create"),
+            InlineKeyboardButton("💠 VIP Pass", callback_data="vip_join"),
         ],
         [
-            InlineKeyboardButton("🔥 3-STEP COMPOUND", callback_data="compound_3"),
-            InlineKeyboardButton("🏆 $30 → $500 TOURNAMENT", callback_data="tournament"),
+            InlineKeyboardButton("📌 Risk Policy", callback_data="rules"),
+            InlineKeyboardButton("🏦 HK Vault VIP", callback_data="vip_join"),
         ],
         [
-            InlineKeyboardButton("🧮 COMPOUND CALC", callback_data="calc"),
-            InlineKeyboardButton("📊 ACCURACY & ALERTS", callback_data="accuracy"),
+            InlineKeyboardButton("📈 3-Step Ladder", callback_data="compound_3"),
+            InlineKeyboardButton("🏅 $30→$500 Sprint", callback_data="tournament"),
         ],
         [
-            InlineKeyboardButton("📚 TRADING EDUCATION", callback_data="edu"),
-            InlineKeyboardButton("🕒 SESSION TIMINGS", callback_data="timings"),
+            InlineKeyboardButton("🧾 ROI Estimator", callback_data="calc"),
+            InlineKeyboardButton("📡 Win Rate Log", callback_data="accuracy"),
         ],
         [
-            InlineKeyboardButton("🤖 AI SIGNALS PRO", callback_data="ai_pro"),
-            InlineKeyboardButton("📣 JOIN HK CHANNEL", url=CHANNEL_URL),
+            InlineKeyboardButton("🗑️ Reset ID", callback_data="account_delete"),
+            InlineKeyboardButton("🆕 Link Account", callback_data="account_create"),
         ],
         [
-            InlineKeyboardButton("☎️ CONTACT OWNER", url=f"https://t.me/{OWNER_USERNAME.lstrip('@')}"),
+            InlineKeyboardButton("🎓 Chart Lab", callback_data="edu"),
+            InlineKeyboardButton("🎟️ Sprint Entry", callback_data="tournament_join"),
         ],
+        [InlineKeyboardButton("🗓️ PKT Session Board", callback_data="timings")],
+        [InlineKeyboardButton("🧠 HK Quant Engine", callback_data="ai_pro")],
+        [InlineKeyboardButton("📣 HK Broadcast Hub", url=CHANNEL_URL)],
+        [InlineKeyboardButton("💬 Direct Owner Desk", url=OWNER_URL)],
     ])
 
 
-def signal_keyboard(mode_cb: str) -> InlineKeyboardMarkup:
+def action_kb(include_guide: bool = False) -> InlineKeyboardMarkup:
+    rows = [
+        [InlineKeyboardButton("🔗 Open Quotex Portal", url=BROKER_LINK)],
+        [
+            InlineKeyboardButton("✔️ Verify ID", callback_data="verify_id"),
+            InlineKeyboardButton("💬 Direct Owner Desk", url=OWNER_URL),
+        ],
+    ]
+    if include_guide:
+        rows.append([InlineKeyboardButton("🎓 Trading Guidance", callback_data="edu")])
+    rows.append([InlineKeyboardButton("↩️ Main Hub", callback_data="back_menu")])
+    return InlineKeyboardMarkup(rows)
+
+
+def signal_kb(mode_cb: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [
-            InlineKeyboardButton("✅ WIN (ITM)", callback_data="win_itm"),
-            InlineKeyboardButton("❌ LOSS (OTM)", callback_data="loss_otm"),
+            InlineKeyboardButton("🟢 ITM Win", callback_data="win_itm"),
+            InlineKeyboardButton("🔴 OTM Loss", callback_data="loss_otm"),
         ],
-        [InlineKeyboardButton("🔄 GENERATE NEW SIGNAL", callback_data=mode_cb)],
-        [InlineKeyboardButton("⬅️ BACK MENU", callback_data="back_menu")],
+        [InlineKeyboardButton("🔁 Next Setup", callback_data=mode_cb)],
+        [InlineKeyboardButton("↩️ Main Hub", callback_data="back_menu")],
     ])
 
 
-def back_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ BACK MENU", callback_data="back_menu")]])
+def back_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[InlineKeyboardButton("↩️ Main Hub", callback_data="back_menu")]])
+
+
+def build_signal(title: str, mode: str) -> str:
+    wins, losses = get_stats()
+    total = wins + losses
+    acc = f"{(wins / total * 100):.1f}%" if total else "Pending"
+    asset = random.choice(ASSETS_OTC) if mode == "otc" else random.choice(ASSETS_ALL)
+    direction = random.choice(["CALL (UP) 🟢", "PUT (DOWN) 🔴"])
+    conf = random.randint(87, 96)
+    expiry = "2 Min" if mode == "future" else "1 Min"
+    return (
+        f"💠 *HK TRADER DESK*\n"
+        f"*{title}*\n\n"
+        f"• Pair: *{asset}*\n"
+        f"• Side: *{direction}*\n"
+        f"• Window: *{datetime.now().strftime('%I:%M %p')}* ({expiry})\n"
+        f"• Edge Score: *{conf}%*\n"
+        f"• Structure: _{random.choice(SETUPS)}_\n"
+        f"• Track Record: *{acc}* ({wins}W / {losses}L)\n"
+        f"• Desk Lead: {OWNER_USERNAME}"
+    )
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = (
-        "💎 *HK TRADER OFFICIAL BOT — HK PREMIUM VIP* 💎\n"
-        "⚠️ _Trading involves financial risk. Signals are for analysis/education._\n\n"
-        "Apna VIP option select karein:"
+        "💠 *HK TRADER OFFICIAL BOT*\n\n"
+        "• Daily PKT Signal Windows\n"
+        "• 3-Step Ladder & $30→$500 Sprint\n"
+        "• 1-on-1 Coaching & Drawdown Guard\n"
+        "• Chart Lab & ID Verification\n\n"
+        "⚠️ _Trading carries risk. Setups are analytical, not guaranteed._\n"
+        f"Desk Lead: {OWNER_USERNAME}"
     )
-    await update.message.reply_text(text, parse_mode="Markdown", reply_markup=vip_main_menu())
+    await update.message.reply_text(
+        text,
+        parse_mode="Markdown",
+        reply_markup=main_menu(),
+        link_preview_options=NO_PREVIEW,
+    )
 
 
-def build_signal_text(title: str, mode: str) -> str:
-    wins, losses = get_stats()
-    total = wins + losses
-    acc = f"{(wins / total * 100):.1f}%" if total else "N/A"
-    asset = random.choice([a for a in ASSETS if "OTC" in a]) if mode == "otc" else random.choice(ASSETS)
-    direction = random.choice(["CALL (BUY) 🟢", "PUT (SELL) 🔴"])
-    conf = random.randint(86, 96)
-    expiry = "2 Minutes" if mode == "future" else "1 Minute"
-    return (
-        f"📊 *{title}*\n\n"
-        f"• Asset: *{asset}*\n"
-        f"• Direction: *{direction}*\n"
-        f"• Entry: *{datetime.now().strftime('%I:%M %p')} / {expiry}*\n"
-        f"• Confidence: *{conf}%*\n"
-        f"• Setup: _{random.choice(SETUPS)}_\n"
-        f"• Live Accuracy: *{acc} ({wins}W / {losses}L)*\n"
-        f"• Analyst: {OWNER_USERNAME}"
+async def post_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if ADMIN_ID and update.effective_user.id != ADMIN_ID:
+        return
+    target_chat = CHANNEL_ID or str(update.effective_chat.id)
+    promo = (
+        "❤️‍🔥 *HK PREMIUM LIVE DESK* ❤️‍🔥\n\n"
+        "💖 Instant Trader ID Check\n"
+        "💘 Disciplined Risk & Session Calls\n"
+        f"📣 Channel: {CHANNEL_URL}\n"
+        f"💬 Support: {OWNER_USERNAME}"
     )
+    await context.bot.send_message(
+        chat_id=target_chat,
+        text=promo,
+        parse_mode="Markdown",
+        link_preview_options=NO_PREVIEW,
+    )
+    await update.message.reply_text("Posted ✅", link_preview_options=NO_PREVIEW)
 
 
 async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -197,78 +281,168 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
     info = get_user(user.id)
 
     if data == "back_menu":
-        await q.edit_message_text("💎 *HK TRADER OFFICIAL BOT — HK PREMIUM VIP* 💎", parse_mode="Markdown", reply_markup=vip_main_menu())
-    elif data == "profile":
-        status = "HK PREMIUM VIP 💎" if info["vip"] else "Standard (Pending VIP)"
         await q.edit_message_text(
-            "👤 *MY PROFILE*\n"
-            f"• Name: {user.full_name}\n"
-            f"• Username: @{user.username or 'N/A'}\n"
-            f"• User ID: `{user.id}`\n"
-            f"• Trader ID: `{info['trader_id'] or 'Not Verified'}`\n"
-            f"• Status: *{status}*",
+            "💠 *HK TRADER OFFICIAL BOT*\nSelect a desk below:",
             parse_mode="Markdown",
-            reply_markup=back_keyboard(),
+            reply_markup=main_menu(),
+            link_preview_options=NO_PREVIEW,
         )
+    elif data == "profile":
+        tier = "HK VAULT VIP 💠" if info["vip"] else "STANDARD (Pending ID)"
+        text = (
+            "🪪 *HK MEMBER CARD*\n\n"
+            f"• Name: {user.full_name}\n"
+            f"• Handle: @{user.username or 'N/A'}\n"
+            f"• UID: `{user.id}`\n"
+            f"• Trader ID: `{info['trader_id'] or 'Unlinked'}`\n"
+            f"• Tier: *{tier}*\n\n"
+            f"• OTC Used: *{info['otc_count']}*\n"
+            f"• Live Used: *{info['live_count']}*\n"
+            f"• Sheets Used: *{info['future_count']}*"
+        )
+        await q.edit_message_text(text, parse_mode="Markdown", reply_markup=back_kb(), link_preview_options=NO_PREVIEW)
     elif data == "verify_id":
         set_user_field(user.id, "awaiting_id", 1)
-        await q.edit_message_text(
-            f"✅ *VERIFY TRADER ID*\n\n1. Register: {BROKER_LINK}\n2. Apni 8-digit Trader ID yahan send karein.",
-            parse_mode="Markdown",
-            reply_markup=back_keyboard(),
+        text = (
+            "✔️ *TRADER ID VERIFICATION*\n\n"
+            "Apna **8-digit Trader ID** abhi message mein bhejein.\n"
+            f"Portal: {BROKER_LINK}"
         )
+        await q.edit_message_text(text, parse_mode="Markdown", reply_markup=back_kb(), link_preview_options=NO_PREVIEW)
+    elif data == "account_delete":
+        set_user_field(user.id, "trader_id", None)
+        set_user_field(user.id, "vip", 0)
+        set_user_field(user.id, "awaiting_id", 0)
+        await q.edit_message_text(
+            "🗑️ *LINKED ID CLEARED*\nAapka saved Trader ID aur VIP flag reset ho gaya hai.",
+            parse_mode="Markdown",
+            reply_markup=back_kb(),
+            link_preview_options=NO_PREVIEW,
+        )
+    elif data in ("account_create", "how_create"):
+        text = (
+            "🛠️ *ACCOUNT SETUP STEPS*\n\n"
+            "1. Official portal se account banayein.\n"
+            "2. Profile se apna 8-digit ID copy karein.\n"
+            "3. *Verify ID* button daba kar submit karein.\n\n"
+            f"Link: {BROKER_LINK}"
+        )
+        await q.edit_message_text(text, parse_mode="Markdown", reply_markup=action_kb(), link_preview_options=NO_PREVIEW)
     elif data in ("sig_otc", "sig_analysis", "sig_future", "ai_pro"):
-        titles = {
-            "sig_otc": "⚡ OTC LIVE SIGNALS HUB",
-            "sig_analysis": "📈 ANALYSIS SIGNALS HUB",
-            "sig_future": "🔮 FUTURE SIGNALS HUB",
-            "ai_pro": "🤖 AI SIGNALS PRO HUB",
-        }
-        mode = "otc" if data == "sig_otc" else ("future" if data == "sig_future" else "live")
-        await q.edit_message_text(build_signal_text(titles[data], mode), parse_mode="Markdown", reply_markup=signal_keyboard(data))
+        if data == "sig_otc":
+            inc_user_count(user.id, "otc_count")
+            title, mode = "OTC DESK SIGNAL", "otc"
+        elif data == "sig_future":
+            inc_user_count(user.id, "future_count")
+            title, mode = "FUTURE CALL", "future"
+        elif data == "ai_pro":
+            inc_user_count(user.id, "live_count")
+            title, mode = "HK QUANT ENGINE", "live"
+        else:
+            inc_user_count(user.id, "live_count")
+            title, mode = "LIVE CHART DESK", "live"
+        await q.edit_message_text(
+            build_signal(title, mode),
+            parse_mode="Markdown",
+            reply_markup=signal_kb(data),
+            link_preview_options=NO_PREVIEW,
+        )
     elif data == "future_list":
-        now_hm = datetime.now().strftime("%H:%M")
-        await q.edit_message_text(
-            f"📋 *FUTURE SIGNAL SCHEDULE*\n• Base Time: *{now_hm}*\n• EUR/USD (OTC) — +5m CALL\n• GBP/USD — +10m PUT\n• USD/JPY (OTC) — +15m CALL",
-            parse_mode="Markdown",
-            reply_markup=back_keyboard(),
+        inc_user_count(user.id, "future_count")
+        now_t = datetime.now().strftime("%H:%M")
+        text = (
+            f"🗂️ *SIGNAL SHEET (Base {now_t} PKT)*\n\n"
+            "• +05m — EUR/USD (OTC) CALL\n"
+            "• +10m — GBP/USD (Live) PUT\n"
+            "• +15m — USD/JPY (OTC) CALL\n"
+            "• +20m — AUD/CAD (OTC) PUT"
         )
+        await q.edit_message_text(text, parse_mode="Markdown", reply_markup=back_kb(), link_preview_options=NO_PREVIEW)
     elif data == "personal":
-        await q.edit_message_text(f"🎯 *PERSONAL SESSIONS*\n1-on-1 live guidance ke liye {OWNER_USERNAME} ko DM karein.", parse_mode="Markdown", reply_markup=back_keyboard())
-    elif data == "recovery":
-        await q.edit_message_text(f"🛡️ *LOSS RECOVERY SESSION*\nDisciplined 2-step recovery plan ke liye {OWNER_USERNAME} se rabta karein.", parse_mode="Markdown", reply_markup=back_keyboard())
-    elif data == "vip_join":
         await q.edit_message_text(
-            f"💎 *HK PREMIUM VIP JOINING*\n\n• Official Link: {BROKER_LINK}\n• Channel: {CHANNEL_URL}\n• Owner: {OWNER_USERNAME}",
+            f"🎙️ *1-ON-1 DESK*\nPersonal review aur session slot ke liye {OWNER_USERNAME} ko DM karein.",
             parse_mode="Markdown",
-            reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("✅ VERIFY TRADER ID", callback_data="verify_id")],
-                [InlineKeyboardButton("⬅️ BACK MENU", callback_data="back_menu")],
-            ]),
+            reply_markup=action_kb(),
+            link_preview_options=NO_PREVIEW,
         )
+    elif data == "recovery":
+        await q.edit_message_text(
+            f"🧯 *DRAWDOWN GUARD*\nMax 2 recovery steps aur fixed stake cap ke saath {OWNER_USERNAME} se plan lein.",
+            parse_mode="Markdown",
+            reply_markup=action_kb(),
+            link_preview_options=NO_PREVIEW,
+        )
+    elif data == "vip_join":
+        text = (
+            "💠 *HK VAULT VIP ACCESS*\n\n"
+            "• Verified ID holders ke liye priority sessions\n"
+            "• Risk sheet aur structured entries\n"
+            f"• Portal: {BROKER_LINK}"
+        )
+        await q.edit_message_text(text, parse_mode="Markdown", reply_markup=action_kb(), link_preview_options=NO_PREVIEW)
     elif data == "rules":
-        await q.edit_message_text("📜 *TRADING RULES*\n• 1–3% risk per trade\n• Max 2 recovery steps\n• Daily target hit ke baad stop", parse_mode="Markdown", reply_markup=back_keyboard())
+        await q.edit_message_text(
+            "📌 *RISK POLICY*\n• 1–3% stake per entry\n• Max 2 recovery attempts\n• Target ya loss cap hit par stop",
+            parse_mode="Markdown",
+            reply_markup=back_kb(),
+            link_preview_options=NO_PREVIEW,
+        )
     elif data == "compound_3":
-        await q.edit_message_text("🔥 *DAILY 3-STEP COMPOUNDING*\n• Step 1: $10 → $18.5\n• Step 2: $18.5 → $34\n• Step 3: $34 → $62", parse_mode="Markdown", reply_markup=back_keyboard())
-    elif data == "tournament":
-        await q.edit_message_text("🏆 *$30 TO $500 TOURNAMENT*\n• Starting: $30\n• Target: $500\n• Trader ID verify hona zaroori hai.", parse_mode="Markdown", reply_markup=back_keyboard())
+        await q.edit_message_text(
+            "📈 *3-STEP LADDER*\n• Step 1: $10 → $18.5\n• Step 2: $18.5 → $34\n• Step 3: $34 → $62",
+            parse_mode="Markdown",
+            reply_markup=back_kb(),
+            link_preview_options=NO_PREVIEW,
+        )
+    elif data in ("tournament", "tournament_join"):
+        text = (
+            "🏅 *$30 → $500 SPRINT*\n"
+            "• Window: 7 Days\n"
+            "• Rule: Verified ID + daily screenshot log\n"
+            f"• Portal: {BROKER_LINK}"
+        )
+        await q.edit_message_text(text, parse_mode="Markdown", reply_markup=action_kb(), link_preview_options=NO_PREVIEW)
     elif data == "calc":
-        await q.edit_message_text("🧮 *COMPOUND CALCULATOR (85% ROI)*\n• $10 × 3 steps ≈ $63\n• $25 × 3 steps ≈ $158\n• $50 × 3 steps ≈ $317", parse_mode="Markdown", reply_markup=back_keyboard())
+        await q.edit_message_text(
+            "🧾 *ROI ESTIMATOR (85% Payout)*\n• $10 × 3 steps ≈ $63\n• $25 × 3 steps ≈ $158\n• $50 × 3 steps ≈ $317",
+            parse_mode="Markdown",
+            reply_markup=back_kb(),
+            link_preview_options=NO_PREVIEW,
+        )
     elif data == "accuracy":
         wins, losses = get_stats()
         total = wins + losses
-        acc = f"{(wins / total * 100):.1f}%" if total else "N/A"
-        await q.edit_message_text(f"📊 *ACCURACY & ALERTS*\n• Wins (ITM): *{wins}*\n• Losses (OTM): *{losses}*\n• Accuracy: *{acc}*", parse_mode="Markdown", reply_markup=back_keyboard())
+        rate = f"{(wins / total * 100):.1f}%" if total else "Pending"
+        await q.edit_message_text(
+            f"📡 *WIN RATE LOG*\n• ITM: *{wins}*\n• OTM: *{losses}*\n• Rate: *{rate}*",
+            parse_mode="Markdown",
+            reply_markup=back_kb(),
+            link_preview_options=NO_PREVIEW,
+        )
     elif data == "edu":
-        await q.edit_message_text("📚 *TRADING EDUCATION*\n• Support/Resistance zones\n• Rejection wicks & volume\n• Session timing discipline", parse_mode="Markdown", reply_markup=back_keyboard())
+        text = (
+            "🎓 *CHART LAB*\n"
+            "• Liquidity sweeps & session highs/lows\n"
+            "• Candle rejection & expiry selection\n"
+            f"• Portal: {BROKER_LINK}"
+        )
+        await q.edit_message_text(text, parse_mode="Markdown", reply_markup=action_kb(include_guide=True), link_preview_options=NO_PREVIEW)
     elif data == "timings":
-        await q.edit_message_text("🕒 *SESSION TIMINGS (PKT)*\n• 01:00 PM\n• 04:00 PM\n• 07:00 PM\n• 09:00 PM", parse_mode="Markdown", reply_markup=back_keyboard())
+        text = (
+            "🗓️ *PKT SESSION BOARD*\n"
+            "• 01:00 PM — VIP Desk\n"
+            "• 04:00 PM — Sprint Check-in\n"
+            "• 07:00 PM — 3-Step Ladder\n"
+            "• 09:00 PM — Open Desk\n"
+            "• 11:00 PM — Late VIP"
+        )
+        await q.edit_message_text(text, parse_mode="Markdown", reply_markup=action_kb(), link_preview_options=NO_PREVIEW)
     elif data == "win_itm":
         add_result(True)
-        await q.answer("WIN (ITM) recorded ✅")
+        await q.answer("ITM logged ✅")
     elif data == "loss_otm":
         add_result(False)
-        await q.answer("LOSS (OTM) recorded ❌")
+        await q.answer("OTM logged ❌")
 
 
 async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -279,12 +453,17 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if info["awaiting_id"]:
         set_user_field(user.id, "trader_id", msg)
         set_user_field(user.id, "awaiting_id", 0)
-        await update.message.reply_text("✅ Trader ID submit ho gayi. Admin approval ka wait karein.", reply_markup=vip_main_menu())
+        await update.message.reply_text(
+            "✔️ Trader ID save ho gayi. Approval ka wait karein.",
+            reply_markup=main_menu(),
+            link_preview_options=NO_PREVIEW,
+        )
         if ADMIN_ID:
             await context.bot.send_message(
                 chat_id=ADMIN_ID,
-                text=f"🔔 *New Trader ID Verification*\nUser: {user.full_name} (@{user.username or 'N/A'})\nID: `{user.id}` | Trader ID: `{msg}`",
+                text=f"🔔 Verify Request: {user.full_name} (`{user.id}`) → `{msg}`",
                 parse_mode="Markdown",
+                link_preview_options=NO_PREVIEW,
             )
 
 
@@ -292,6 +471,7 @@ async def process_update(payload: dict):
     init_db()
     app = ApplicationBuilder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("post", post_cmd))
     app.add_handler(CallbackQueryHandler(callbacks))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_handler))
     await app.initialize()
